@@ -1,20 +1,21 @@
-// Meridian Odds Desk — Live prediction market bot for predicted-predictions-week-01 (Node 22+, stdlib only).
-// Optimized for annualized MPPM(gamma = 10) with strict prediction-only compliance, resolution-risk avoidance,
-// cash-buffered mean-reversion tranches, Day-1 min-fills assurance, and UTC drawdown circuit breakers.
+// Meridian Carry Desk v2 — Passive limit prediction market bot for predicted-predictions-week-01 (Node 22+, stdlib only).
+// Optimized for annualized MPPM(gamma = 10) with 100% passive GTC limit orders (zero market orders),
+// strict top-2 CLOB depth & micro-impact sizing, diversified near-term favourite carry held to $1.00 settlement,
+// and deep-book tight-spread secondary lane with 6-hour per-symbol cooldown and zero hair-trigger stop-losses.
 //
 // Required env vars for live trading (never commit keys):
 //   CT_API_KEY                       API key for your bound predicted.gg agent
 //   RACE_COMMIT8                     First 8 hex chars of your submitted git commit SHA
 // Optional env vars:
 //   PREDICTED_API_URL or CT_API_URL  Base URL (default "https://api.predicted.gg")
-//   TRADE_SYMBOLS                    Comma-separated symbols (default: up to 10 picked daily)
+//   TRADE_SYMBOLS                    Comma-separated symbols (default: up to 16 picked daily)
 //   PRICE_FEED_URL                   External JSON price endpoint (supports "{symbol}")
 //   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
 //   REFERENCE_PRICE                  Single-symbol fallback reference price
 //   POLL_INTERVAL_SEC                Tick cadence in seconds (default "60")
-//   MAX_POSITION_FRAC                Max single-contract equity fraction (default "0.10", cap "0.15")
+//   MAX_POSITION_FRAC                Max single-contract equity fraction (default "0.03", cap "0.15")
 //   MAX_TOTAL_EXPOSURE_FRAC          Max aggregate invested equity fraction (default "0.35")
-//   MIN_DAYS_TO_END                  Min days until market resolution (default "14")
+//   RACE_END_CUTOFF_ISO              Near-term resolution cutoff (default "2027-01-02T20:00:00Z")
 //   STATE_FILE                       External JSON state path (never inside git repo)
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 // CLI flags:
@@ -28,59 +29,112 @@ import { pathToFileURL } from 'node:url';
 
 export const ASSET_CLASS = 'prediction';
 export const TIME_IN_FORCE = 'gtc';
+export const ORDER_TYPE = 'limit';
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const PREDICTION_SYMBOL_RE = /_(YES|NO)\.[A-Z0-9]+$/;
-const TRADED_SUFFIX = '_YES.POLYMARKET';
 
+const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const UNIT_MULTIPLIER = 1;
 const QTY_DECIMALS = 2;
+const DEFAULT_PRICE_INCREMENT = 0.01;
 
-// Portfolio & MPPM(gamma=10) risk parameters
-const MAX_ORDER_EQUITY_FRAC = 0.15;
-const DEFAULT_MAX_POS_FRAC = 0.10;
-const DEFAULT_MAX_TOTAL_EXPOSURE_FRAC = 0.35;
-const MIN_TRANCHE_FRAC = 0.03;
-const MAX_TRANCHE_FRAC = 0.05;
-const STARTER_TRANCHE_FRAC = 0.025;
-const STARTER_MAX_POSITIONS = 6;
-const MIN_FILLS_TARGET = 10;
+// Portfolio, micro-impact & MPPM(gamma=10) risk parameters
+export const MAX_ORDER_EQUITY_FRAC = 0.15;
+export const MAX_ORDER_NOTIONAL_USD = 1_200;
+export const ORDER_EQUITY_FRAC = 0.015;
+export const ORDER_DEPTH_IMPACT_FRAC = 0.06;
+export const DEFAULT_MAX_POS_FRAC = 0.03;
+export const DEFAULT_MAX_TOTAL_EXPOSURE_FRAC = 0.35;
+export const MIN_FILLS_TARGET = 12;
+export const MAX_FILLS_TARGET = 16;
 
-// Universe filtering
-const DEFAULT_PICKS = 10;
-const PICK_MIN_PRICE = 0.20;
-const PICK_MAX_PRICE = 0.80;
-const STARTER_MIN_PRICE = 0.25;
-const STARTER_MAX_PRICE = 0.75;
-const PICK_MAX_SPREAD = 0.03;
-const PICK_FALLBACK_MAX_SPREAD = 0.045;
-const STARTER_MAX_SPREAD = 0.025;
-const DEFAULT_MIN_DAYS_TO_END = 14;
-const EXIT_DAYS_TO_END = 8;
-const MARKETS_READ = 500;
+// Strict CLOB depth & spread gates
+export const MIN_TOP2_DEPTH_USD = 6_000;
+export const MAX_ENTRY_SPREAD = 0.015;
+export const SECONDARY_MIN_TOP2_DEPTH_USD = 12_000;
+export const SECONDARY_MAX_SPREAD = 0.010;
+
+// Strategy lanes
+export const DEFAULT_RACE_CUTOFF_ISO = '2027-01-02T20:00:00Z';
+export const NEAR_TERM_MIN_HOURS_LEFT = 6;
+export const FAV_MIN_BID = 0.78;
+export const FAV_MAX_BID = 0.95;
+export const SECONDARY_MIN_MID = 0.35;
+export const SECONDARY_MAX_MID = 0.88;
+export const DEFAULT_PICKS = 16;
+export const NEAR_TERM_FAV_TARGET = 12;
+const MARKETS_READ = 1200;
 const LOOKUP_MS = 900_000;
 
-// Signal parameters (20-bar EWMA mean-reversion)
+// Passive order management & cooldowns
+export const STALE_ORDER_MS = 15 * 60_000;
+export const SYMBOL_COOLDOWN_MS = 6 * HOUR_MS;
+
+// Exit discipline (NO hair-trigger -2.5% market stop-loss)
 const HISTORY_WINDOW = 20;
 const EWMA_ALPHA = 2 / (HISTORY_WINDOW + 1);
-const MIN_BARS_MEAN_REV = 6;
-const DIP_ENTRY_MIN = -0.025;
-const DIP_ENTRY_MAX = -0.012;
-const TAKE_PROFIT_PARTIAL = 0.015;
-const TAKE_PROFIT_FULL = 0.030;
-const STOP_LOSS = -0.025;
-const TRAIL_ARM = 0.018;
-const TRAIL_GIVEBACK = 0.010;
-const MICRO_TRIM_GAIN = 0.006;
+export const SECONDARY_TAKE_PROFIT_ADD = 0.015;
+export const EMERGENCY_PASSIVE_STOP = -0.08;
 
-// Circuit breaker thresholds
-const DAILY_DRAWDOWN_LIMIT = -0.015;
-const PEAK_DRAWDOWN_LIMIT = -0.030;
+// Circuit breaker thresholds (halts new entries only; never market-dumps)
+const DAILY_DRAWDOWN_LIMIT = -0.025;
+const PEAK_DRAWDOWN_LIMIT = -0.050;
 
-/** Lower-bound rounded decimal string for partial sells. */
+const BLOCKED_RESOLUTION_STATUSES = new Set([
+  'proposed',
+  'disputed',
+  'resolved',
+  'pending_resolution',
+  'closed',
+  'paused',
+]);
+
+/** Lower-bound rounded decimal string for contract quantities. */
 export function floorQty(qty) {
   const scale = 10 ** QTY_DECIMALS;
   return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
+}
+
+/** Decimal places implied by a positive price increment (e.g. 0.01 -> 2, 0.001 -> 3). */
+function incrementDecimals(increment) {
+  const s = String(increment);
+  if (s.includes('e-')) {
+    return Math.min(6, Math.max(0, Number(s.split('e-')[1]) || 2));
+  }
+  const idx = s.indexOf('.');
+  return idx >= 0 ? Math.min(6, s.length - idx - 1) : 0;
+}
+
+/** Rounds a passive buy limit DOWN to price_increment, strictly bounded in (0, 1). */
+export function roundPriceDown(price, increment = DEFAULT_PRICE_INCREMENT) {
+  const inc = Number.isFinite(Number(increment)) && Number(increment) > 0 ? Number(increment) : DEFAULT_PRICE_INCREMENT;
+  const decimals = incrementDecimals(inc);
+  const rounded = Math.floor(Number(price) / inc + 1e-9) * inc;
+  const clamped = Math.max(inc, Math.min(1 - inc, rounded));
+  return clamped.toFixed(decimals);
+}
+
+/** Rounds a passive sell limit UP to price_increment, strictly bounded in (0, 1). */
+export function roundPriceUp(price, increment = DEFAULT_PRICE_INCREMENT) {
+  const inc = Number.isFinite(Number(increment)) && Number(increment) > 0 ? Number(increment) : DEFAULT_PRICE_INCREMENT;
+  const decimals = incrementDecimals(inc);
+  const rounded = Math.ceil(Number(price) / inc - 1e-9) * inc;
+  const clamped = Math.max(inc, Math.min(1 - inc, rounded));
+  return clamped.toFixed(decimals);
+}
+
+/** Passive limit price formatter: buys round DOWN (<= bestBid), sells round UP (>= bestAsk). */
+export function roundLimitPrice(price, side, increment = DEFAULT_PRICE_INCREMENT) {
+  return side === 'buy' ? roundPriceDown(price, increment) : roundPriceUp(price, increment);
+}
+
+/** Returns true if a market resolution status indicates proposed/disputed/resolved/blocked. */
+export function isDisputedMarket(status) {
+  if (status == null || status === '') return false;
+  const s = String(status).trim().toLowerCase();
+  if (!s || s === 'none' || s === 'open' || s === 'active') return false;
+  return BLOCKED_RESOLUTION_STATUSES.has(s) || s.includes('disput') || s.includes('propos') || s.includes('resolv');
 }
 
 /** Deterministic UTC day key YYYY-MM-DD. */
@@ -136,9 +190,10 @@ export function eventClusterKey(symbol, eventKey = null) {
 
 /**
  * Hard compliance gate executed before EVERY order submission.
- * Rejects crypto/equity orders, missing/invalid tags, malformed symbols, and oversized buys.
+ * Enforces 100% passive GTC limit orders in asset_class="prediction", blocks market orders,
+ * untagged orders, out-of-class orders, disputed markets, crossing limits, and oversized orders.
  */
-export function assertPredictionOrder(orderRequest, { equity, commit8 }) {
+export function assertPredictionOrder(orderRequest, { equity, commit8, resolutionStatus = null, bestBid = null, bestAsk = null }) {
   if (!orderRequest || typeof orderRequest !== 'object') {
     throw new Error('Order request must be an object');
   }
@@ -158,32 +213,96 @@ export function assertPredictionOrder(orderRequest, { equity, commit8 }) {
   if (orderRequest.side !== 'buy' && orderRequest.side !== 'sell') {
     throw new Error(`COMPLIANCE_BLOCK: invalid side "${orderRequest.side}"`);
   }
-  if (orderRequest.type !== 'market' && orderRequest.type !== 'limit') {
-    throw new Error(`COMPLIANCE_BLOCK: invalid order type "${orderRequest.type}"`);
+  if (orderRequest.type !== ORDER_TYPE) {
+    throw new Error(`COMPLIANCE_BLOCK: only passive "${ORDER_TYPE}" orders allowed, got "${orderRequest.type}"`);
   }
   if (orderRequest.time_in_force !== TIME_IN_FORCE) {
     throw new Error(`COMPLIANCE_BLOCK: time_in_force must be "${TIME_IN_FORCE}", got "${orderRequest.time_in_force}"`);
   }
+  if (orderRequest.side === 'buy' && isDisputedMarket(resolutionStatus)) {
+    throw new Error(`COMPLIANCE_BLOCK: cannot open/add on disputed/proposed market "${orderRequest.symbol}" (status=${resolutionStatus})`);
+  }
+  const qty = Number(orderRequest.qty);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Error(`COMPLIANCE_BLOCK: limit order qty must be positive, got "${orderRequest.qty}"`);
+  }
+  const limitPrice = Number(orderRequest.limit_price);
+  if (!Number.isFinite(limitPrice) || limitPrice <= 0 || limitPrice >= 1) {
+    throw new Error(`COMPLIANCE_BLOCK: limit_price must be strictly in (0, 1), got "${orderRequest.limit_price}"`);
+  }
   if (orderRequest.side === 'buy') {
-    const notional = Number(orderRequest.notional);
-    if (!Number.isFinite(notional) || notional <= 0) {
-      throw new Error(`COMPLIANCE_BLOCK: buy notional must be positive, got "${orderRequest.notional}"`);
+    if (Number.isFinite(bestBid) && limitPrice > bestBid + 1e-9) {
+      throw new Error(`COMPLIANCE_BLOCK: passive buy limit_price ${limitPrice} exceeds bestBid ${bestBid}`);
     }
-    if (!Number.isFinite(equity) || equity <= 0) {
-      throw new Error('COMPLIANCE_BLOCK: equity must be positive for buy sizing check');
-    }
-    if (notional > equity * MAX_ORDER_EQUITY_FRAC + 1e-6) {
-      throw new Error(
-        `COMPLIANCE_BLOCK: notional $${notional.toFixed(2)} exceeds ${(MAX_ORDER_EQUITY_FRAC * 100).toFixed(0)}% equity cap ($${(equity * MAX_ORDER_EQUITY_FRAC).toFixed(2)})`,
-      );
+    if (Number.isFinite(bestAsk) && limitPrice >= bestAsk - 1e-9) {
+      throw new Error(`COMPLIANCE_BLOCK: buy limit_price ${limitPrice} crosses bestAsk ${bestAsk}`);
     }
   } else {
-    const qty = Number(orderRequest.qty);
-    if (!Number.isFinite(qty) || qty <= 0) {
-      throw new Error(`COMPLIANCE_BLOCK: sell qty must be positive, got "${orderRequest.qty}"`);
+    if (Number.isFinite(bestAsk) && limitPrice < bestAsk - 1e-9) {
+      throw new Error(`COMPLIANCE_BLOCK: passive sell limit_price ${limitPrice} below bestAsk ${bestAsk}`);
+    }
+    if (Number.isFinite(bestBid) && limitPrice <= bestBid + 1e-9) {
+      throw new Error(`COMPLIANCE_BLOCK: sell limit_price ${limitPrice} crosses bestBid ${bestBid}`);
     }
   }
+  const notional = qty * limitPrice;
+  if (!Number.isFinite(equity) || equity <= 0) {
+    throw new Error('COMPLIANCE_BLOCK: equity must be positive for order sizing check');
+  }
+  if (orderRequest.side === 'buy' && notional > equity * MAX_ORDER_EQUITY_FRAC + 1e-6) {
+    throw new Error(
+      `COMPLIANCE_BLOCK: notional $${notional.toFixed(2)} exceeds ${(MAX_ORDER_EQUITY_FRAC * 100).toFixed(0)}% equity cap ($${(equity * MAX_ORDER_EQUITY_FRAC).toFixed(2)})`,
+    );
+  }
   return true;
+}
+
+/** Computes top-2 level bid/ask notional depth in USD from a Polymarket CLOB order book doc. */
+export function computeBookDepth(doc, levels = 2) {
+  const sortSide = (arr, desc) => (Array.isArray(arr) ? arr : [])
+    .map((l) => ({ price: Number(l.price), size: Number(l.size) }))
+    .filter((l) => Number.isFinite(l.price) && Number.isFinite(l.size) && l.price > 0 && l.size > 0)
+    .sort((a, b) => (desc ? b.price - a.price : a.price - b.price));
+
+  const bids = sortSide(doc?.bids, true);
+  const asks = sortSide(doc?.asks, false);
+  if (bids.length === 0 || asks.length === 0) return null;
+  const bid = bids[0].price;
+  const ask = asks[0].price;
+  if (bid <= 0 || ask <= 0 || ask < bid) return null;
+  const top2BidDepthUsd = bids.slice(0, levels).reduce((sum, l) => sum + l.price * l.size, 0);
+  const top2AskDepthUsd = asks.slice(0, levels).reduce((sum, l) => sum + l.price * l.size, 0);
+  const tickSize = Number(doc?.tick_size);
+  return {
+    bid,
+    ask,
+    mid: Math.round(((bid + ask) / 2) * 1e6) / 1e6,
+    spread: Math.round((ask - bid) * 1e6) / 1e6,
+    top2BidDepthUsd,
+    top2AskDepthUsd,
+    top2DepthUsd: Math.min(top2BidDepthUsd, top2AskDepthUsd),
+    tickSize: Number.isFinite(tickSize) && tickSize > 0 ? tickSize : DEFAULT_PRICE_INCREMENT,
+  };
+}
+
+/** Micro-impact capped order sizing: min(1200, equity * 0.015, top2DepthUsd * 0.06). */
+export function computeOrderSizing({ equity, top2DepthUsd, limitPrice, remainingPos = Infinity, remainingTotal = Infinity }) {
+  const cap = Math.min(
+    MAX_ORDER_NOTIONAL_USD,
+    equity * ORDER_EQUITY_FRAC,
+    top2DepthUsd * ORDER_DEPTH_IMPACT_FRAC,
+    remainingPos,
+    remainingTotal,
+  );
+  if (!Number.isFinite(cap) || cap <= 0 || !Number.isFinite(limitPrice) || limitPrice <= 0) {
+    return { notional: 0, qty: '0.00' };
+  }
+  const qtyStr = floorQty(cap / limitPrice);
+  const qtyNum = Number(qtyStr);
+  return {
+    notional: qtyNum * limitPrice,
+    qty: qtyStr,
+  };
 }
 
 /** Computes rolling EWMA, simple mean, and realized bar volatility over price history. */
@@ -215,12 +334,11 @@ export function computeEwmaVol(prices) {
   return { ewma, mean, vol, deviation, last, count: window.length };
 }
 
-/** Inverse-volatility tranche fraction bounded in [MIN_TRANCHE_FRAC, MAX_TRANCHE_FRAC]. */
+/** Bounded tranche fraction helper retained for compatibility (capped at ORDER_EQUITY_FRAC). */
 export function computeTrancheFrac(vol) {
   const safeVol = Number.isFinite(vol) && vol > 0 ? vol : 0.005;
-  // Low vol (~0.002) -> ~5%; higher vol (~0.015+) -> 3%.
-  const scaled = MAX_TRANCHE_FRAC - Math.max(0, safeVol - 0.002) * 1.5;
-  return Math.max(MIN_TRANCHE_FRAC, Math.min(MAX_TRANCHE_FRAC, scaled));
+  const scaled = ORDER_EQUITY_FRAC - Math.max(0, safeVol - 0.002) * 0.5;
+  return Math.max(0.01, Math.min(ORDER_EQUITY_FRAC, scaled));
 }
 
 /** Updates UTC daily/peak equity tracking and evaluates the drawdown circuit breaker. */
@@ -249,163 +367,278 @@ export function checkCircuitBreaker(state, equity, now = Date.now()) {
 }
 
 /**
- * Evaluates a single prediction contract and returns an actionable decision.
- * Actions: 'hold' | 'buy' | 'trim' | 'close'
+ * Passive strategy evaluator for Meridian Carry Desk v2.
+ * Lane 1 ("favourite_carry"): Near-term deep favourites (0.78 <= bestBid <= 0.95, spread <= 0.015, depth >= $6k)
+ *   -> passive GTC limit buy at bestBid, HOLD TO $1.00 SETTLEMENT (zero exit fee/spread).
+ * Lane 2 ("deep_book_hold"): Deepest-book liquid contracts (depth >= $12k, spread <= 0.010, 0.35 <= mid <= 0.88)
+ *   -> passive GTC limit buy at bestBid, passive TP at max(entry + 0.015, bestAsk), 6h per-symbol cooldown.
+ * NO hair-trigger -2.5% market stop-loss; only passive limit exit if mid drops > 8% below entry.
+ * Actions: 'hold' | 'buy' | 'close'
  */
 export function evaluateSignal({
   symbol,
+  lane = 'deep_book_hold',
   price,
-  spread,
-  endsAt,
-  posQty,
-  entryInfo,
-  stats,
-  equity,
-  totalInvested,
-  maxPosFrac,
-  maxTotalExposureFrac,
-  windowFills,
-  starterCount,
-  circuitBreakerHalted,
+  bid = price,
+  ask = price,
+  spread = 0,
+  top2BidDepthUsd = 0,
+  top2AskDepthUsd = 0,
+  endsAt = NaN,
+  resolutionStatus = null,
+  priceIncrement = DEFAULT_PRICE_INCREMENT,
+  posQty = 0,
+  entryInfo = null,
+  hasOpenOrder = false,
+  lastOrderAt = 0,
+  equity = 100_000,
+  totalInvested = 0,
+  maxPosFrac = DEFAULT_MAX_POS_FRAC,
+  maxTotalExposureFrac = DEFAULT_MAX_TOTAL_EXPOSURE_FRAC,
+  windowFills = 0,
+  circuitBreakerHalted = false,
+  raceCutoffMs = Date.parse(DEFAULT_RACE_CUTOFF_ISO),
   now = Date.now(),
 }) {
-  const currentValue = posQty * price * UNIT_MULTIPLIER;
+  const effectiveBid = Number.isFinite(bid) && bid > 0 ? bid : price;
+  const effectiveAsk = Number.isFinite(ask) && ask > 0 ? ask : price;
+  const effectiveMid = Number.isFinite(price) && price > 0 ? price : (effectiveBid + effectiveAsk) / 2;
+  const effectiveSpread = Number.isFinite(spread) ? spread : Math.max(0, effectiveAsk - effectiveBid);
+  const top2DepthUsd = Math.min(Number(top2BidDepthUsd) || 0, Number(top2AskDepthUsd) || 0);
+  const currentValue = posQty * effectiveMid * UNIT_MULTIPLIER;
 
-  if (circuitBreakerHalted) {
-    if (posQty > 0) return { action: 'close', reason: 'circuit_breaker_flatten', targetFrac: 0 };
-    return { action: 'hold', reason: 'circuit_breaker_halted', targetFrac: 0 };
+  if (hasOpenOrder) {
+    return { action: 'hold', reason: 'open_order_resting' };
   }
 
-  // Expiry safety exit: never hold a binary contract into its final resolution week.
-  if (posQty > 0 && Number.isFinite(endsAt) && endsAt - now <= EXIT_DAYS_TO_END * DAY_MS) {
-    return { action: 'close', reason: 'expiry_safety_exit', targetFrac: 0 };
-  }
-
-  // Active position management: take-profit, trailing stop, hard stop-loss, or micro-trim for fills.
+  // Active position management
   if (posQty > 0) {
-    const entryPrice = entryInfo?.avgPrice > 0 ? entryInfo.avgPrice : price;
-    const highWater = Math.max(entryInfo?.highWater ?? entryPrice, price);
-    const gain = (price - entryPrice) / entryPrice;
-    const peakGain = (highWater - entryPrice) / entryPrice;
+    const entryPrice = entryInfo?.avgPrice > 0 ? entryInfo.avgPrice : effectiveMid;
+    const isCarry = entryInfo?.lane === 'favourite_carry' || lane === 'favourite_carry';
+    const relMove = entryPrice > 0 ? (effectiveMid - entryPrice) / entryPrice : 0;
 
-    if (gain <= STOP_LOSS) {
-      return { action: 'close', reason: 'hard_stop_loss', gain };
+    // Emergency passive limit exit only on confirmed >8% breakdown (never panic-dump into thin bid)
+    if (relMove <= EMERGENCY_PASSIVE_STOP && effectiveAsk > 0 && effectiveAsk < 1) {
+      const limitPrice = roundPriceUp(effectiveAsk, priceIncrement);
+      return {
+        action: 'close',
+        reason: 'emergency_passive_stop',
+        limitPrice,
+        relMove,
+      };
     }
-    if (gain >= TAKE_PROFIT_FULL) {
-      return { action: 'close', reason: 'take_profit_full', gain };
+
+    // Primary lane: HOLD TO $1.00 SETTLEMENT (zero exit fee, zero exit spread)
+    if (isCarry && (!Number.isFinite(endsAt) || endsAt <= raceCutoffMs)) {
+      return { action: 'hold', reason: 'hold_to_settlement', relMove };
     }
-    if (peakGain >= TRAIL_ARM && highWater - price >= entryPrice * TRAIL_GIVEBACK) {
-      return { action: 'close', reason: 'trailing_stop_exit', gain };
+
+    // Secondary lane: passive limit take-profit at max(entryPrice + 0.015, bestAsk)
+    const tpTarget = Math.min(0.99, Math.max(entryPrice + SECONDARY_TAKE_PROFIT_ADD, effectiveAsk));
+    const limitPrice = roundPriceUp(tpTarget, priceIncrement);
+    if (Number(limitPrice) >= effectiveAsk - 1e-9 && Number(limitPrice) > entryPrice + 1e-9) {
+      return {
+        action: 'close',
+        reason: 'passive_take_profit',
+        limitPrice,
+        relMove,
+      };
     }
-    if (gain >= TAKE_PROFIT_PARTIAL && !entryInfo?.partialTrimDone) {
-      return { action: 'trim', reason: 'take_profit_partial', trimFrac: 0.5, gain };
-    }
-    if (windowFills < MIN_FILLS_TARGET && gain >= MICRO_TRIM_GAIN && !entryInfo?.microTrimDone) {
-      return { action: 'trim', reason: 'min_fills_micro_trim', trimFrac: 0.35, gain };
-    }
+    return { action: 'hold', reason: 'secondary_hold', relMove };
   }
 
-  // New entry checks
+  // New entry gates
+  if (circuitBreakerHalted) {
+    return { action: 'hold', reason: 'circuit_breaker_halted' };
+  }
+  if (isDisputedMarket(resolutionStatus)) {
+    return { action: 'hold', reason: 'market_disputed_or_proposed' };
+  }
+  if (windowFills >= MAX_FILLS_TARGET) {
+    return { action: 'hold', reason: 'max_fills_target_reached' };
+  }
   if (totalInvested >= equity * maxTotalExposureFrac) {
     return { action: 'hold', reason: 'max_total_exposure_reached' };
   }
   if (currentValue >= equity * maxPosFrac * 0.95) {
     return { action: 'hold', reason: 'max_position_reached' };
   }
-  if (Number.isFinite(endsAt) && endsAt - now <= DEFAULT_MIN_DAYS_TO_END * DAY_MS) {
-    return { action: 'hold', reason: 'too_close_to_expiry' };
+  if (lastOrderAt > 0 && now - lastOrderAt < SYMBOL_COOLDOWN_MS) {
+    return { action: 'hold', reason: 'symbol_cooldown_active' };
   }
 
-  // Day-1 min-fills starter deployment: small uncorrelated tranches in ultra-liquid mid-range markets.
-  const canStarter =
-    posQty === 0 &&
-    windowFills < MIN_FILLS_TARGET &&
-    starterCount < STARTER_MAX_POSITIONS &&
-    stats.count >= 2 &&
-    price >= STARTER_MIN_PRICE &&
-    price <= STARTER_MAX_PRICE &&
-    (spread == null || spread <= STARTER_MAX_SPREAD);
-  if (canStarter) {
-    const remainingBudget = equity * maxTotalExposureFrac - totalInvested;
-    const notional = Math.min(equity * STARTER_TRANCHE_FRAC, equity * maxPosFrac, remainingBudget);
-    if (notional >= equity * 0.01) {
-      return { action: 'buy', reason: 'starter_diversified_entry', notional, isStarter: true };
-    }
+  // Strict universal depth & spread gate
+  if (top2BidDepthUsd < MIN_TOP2_DEPTH_USD || top2AskDepthUsd < MIN_TOP2_DEPTH_USD) {
+    return { action: 'hold', reason: 'insufficient_top2_depth' };
+  }
+  if (effectiveSpread < 0 || effectiveSpread > MAX_ENTRY_SPREAD + 1e-9) {
+    return { action: 'hold', reason: 'spread_too_wide' };
   }
 
-  // Core alpha: low-variance mean-reversion on controlled dips below rolling 20-bar EWMA.
-  // Microstructure guard: require dip magnitude >= 1.2x relative bid-ask spread (1.0x round-trip + buffer).
-  const relSpread = spread != null && price > 0 ? spread / price : 0;
-  const minEffectiveDip = Math.min(Math.abs(DIP_ENTRY_MIN), Math.max(Math.abs(DIP_ENTRY_MAX), relSpread * 1.2));
+  let selectedLane = null;
   if (
-    stats.count >= MIN_BARS_MEAN_REV &&
-    price >= PICK_MIN_PRICE &&
-    price <= PICK_MAX_PRICE &&
-    (spread == null || spread <= PICK_MAX_SPREAD) &&
-    stats.deviation >= DIP_ENTRY_MIN &&
-    stats.deviation <= -minEffectiveDip
+    Number.isFinite(endsAt) &&
+    endsAt >= now + NEAR_TERM_MIN_HOURS_LEFT * HOUR_MS &&
+    endsAt < raceCutoffMs &&
+    effectiveBid >= FAV_MIN_BID &&
+    effectiveBid <= FAV_MAX_BID &&
+    effectiveSpread <= MAX_ENTRY_SPREAD + 1e-9
   ) {
-    const trancheFrac = computeTrancheFrac(stats.vol);
-    const remainingPos = equity * maxPosFrac - currentValue;
-    const remainingTotal = equity * maxTotalExposureFrac - totalInvested;
-    const notional = Math.min(equity * trancheFrac, remainingPos, remainingTotal);
-    if (notional >= equity * 0.01) {
-      return { action: 'buy', reason: 'ewma_mean_reversion_dip', notional, deviation: stats.deviation };
-    }
+    selectedLane = 'favourite_carry';
+  } else if (
+    top2BidDepthUsd >= SECONDARY_MIN_TOP2_DEPTH_USD &&
+    top2AskDepthUsd >= SECONDARY_MIN_TOP2_DEPTH_USD &&
+    effectiveSpread <= SECONDARY_MAX_SPREAD + 1e-9 &&
+    effectiveMid >= SECONDARY_MIN_MID &&
+    effectiveMid <= SECONDARY_MAX_MID &&
+    (!Number.isFinite(endsAt) || endsAt >= raceCutoffMs || effectiveMid >= 0.72)
+  ) {
+    selectedLane = 'deep_book_hold';
   }
 
-  return { action: 'hold', reason: 'no_signal' };
+  if (!selectedLane) {
+    return { action: 'hold', reason: 'outside_lane_criteria' };
+  }
+
+  const limitPrice = roundPriceDown(effectiveBid, priceIncrement);
+  const limitNum = Number(limitPrice);
+  if (!(limitNum > 0 && limitNum < 1 && limitNum < effectiveAsk)) {
+    return { action: 'hold', reason: 'invalid_passive_limit' };
+  }
+
+  const remainingPos = Math.max(0, equity * maxPosFrac - currentValue);
+  const remainingTotal = Math.max(0, equity * maxTotalExposureFrac - totalInvested);
+  const sizing = computeOrderSizing({
+    equity,
+    top2DepthUsd,
+    limitPrice: limitNum,
+    remainingPos,
+    remainingTotal,
+  });
+  if (Number(sizing.qty) <= 0 || sizing.notional < 10) {
+    return { action: 'hold', reason: 'size_below_minimum' };
+  }
+
+  return {
+    action: 'buy',
+    lane: selectedLane,
+    reason: selectedLane === 'favourite_carry' ? 'favourite_carry_passive_bid' : 'deep_book_passive_bid',
+    limitPrice,
+    qty: sizing.qty,
+    notional: sizing.notional,
+  };
 }
 
-/** Filters and selects up to `maxPicks` liquid, mid-probability, long-dated, uncorrelated contracts. */
+/**
+ * Dual-lane diversified universe selector:
+ * 1. Primary: near-term favourites resolving [now + 6h, raceCutoffMs) with 0.78 <= bid <= 0.95,
+ *    spread <= 0.015, top-2 bid & ask depth >= $6,000, not proposed/disputed.
+ * 2. Secondary (when < 12 near-term favourites): deepest-book (>= $12,000 top-2 depth each side),
+ *    tightest-spread (<= 0.010), 0.35 <= mid <= 0.88, not proposed/disputed.
+ * Deduplicates by event cluster so correlated markets (including YES+NO pairs) never double up.
+ */
 export function selectDiversifiedPicks(contracts, books, {
   now = Date.now(),
-  minDaysToEnd = DEFAULT_MIN_DAYS_TO_END,
+  raceCutoffMs = Date.parse(DEFAULT_RACE_CUTOFF_ISO),
   maxPicks = DEFAULT_PICKS,
 } = {}) {
-  const eligible = [];
+  const primaries = [];
+  const secondaries = [];
+
   for (const c of contracts) {
-    if (!Number.isFinite(c.endsAt) || c.endsAt <= now + minDaysToEnd * DAY_MS) continue;
+    if (isDisputedMarket(c.resolutionStatus)) continue;
     const book = books.get(c.token);
     if (!book) continue;
-    const spread = book.ask - book.bid;
-    if (book.mid < PICK_MIN_PRICE || book.mid > PICK_MAX_PRICE) continue;
-    if (spread < 0 || spread > PICK_FALLBACK_MAX_SPREAD) continue;
-    const liqScore = c.volume / (1 + 100 * spread);
-    eligible.push({ ...c, bid: book.bid, ask: book.ask, mid: book.mid, spread, liqScore });
-  }
-  eligible.sort((a, b) => b.liqScore - a.liqScore);
+    const bid = Number(book.bid);
+    const ask = Number(book.ask);
+    const mid = Number.isFinite(Number(book.mid)) ? Number(book.mid) : (bid + ask) / 2;
+    const spread = Number.isFinite(Number(book.spread)) ? Number(book.spread) : ask - bid;
+    const bidDepth = Number(book.top2BidDepthUsd ?? 0);
+    const askDepth = Number(book.top2AskDepthUsd ?? 0);
+    const minDepth = Math.min(bidDepth, askDepth);
+    if (!(bid > 0 && ask > 0 && ask >= bid)) continue;
+    if (bidDepth < MIN_TOP2_DEPTH_USD || askDepth < MIN_TOP2_DEPTH_USD) continue;
+    if (spread < 0 || spread > MAX_ENTRY_SPREAD + 1e-9) continue;
 
-  const pickWithMaxSpread = (candidates, spreadCap, out, usedClusters, usedSymbols) => {
-    for (const c of candidates) {
-      if (out.length >= maxPicks) break;
-      if (c.spread > spreadCap || usedSymbols.has(c.symbol)) continue;
-      const clusters = eventClusterKeys(c.symbol, c.eventKey);
-      if (clusters.some((k) => usedClusters.has(k))) continue;
-      for (const k of clusters) usedClusters.add(k);
-      usedSymbols.add(c.symbol);
-      out.push(c);
+    const isNearTermFav =
+      Number.isFinite(c.endsAt) &&
+      c.endsAt >= now + NEAR_TERM_MIN_HOURS_LEFT * HOUR_MS &&
+      c.endsAt < raceCutoffMs &&
+      bid >= FAV_MIN_BID &&
+      bid <= FAV_MAX_BID;
+
+    const enriched = {
+      ...c,
+      bid,
+      ask,
+      mid,
+      spread,
+      top2BidDepthUsd: bidDepth,
+      top2AskDepthUsd: askDepth,
+      top2DepthUsd: minDepth,
+      tickSize: Number(book.tickSize) || DEFAULT_PRICE_INCREMENT,
+    };
+
+    if (isNearTermFav) {
+      // Favor highest carry yield per day left, weighted by book depth and tight spread.
+      const hoursLeft = Math.max(NEAR_TERM_MIN_HOURS_LEFT, (c.endsAt - now) / HOUR_MS);
+      const yieldPerDay = ((1 - bid) / bid) / (hoursLeft / 24);
+      const score = yieldPerDay * Math.log10(Math.max(10, minDepth)) / (1 + 50 * spread);
+      primaries.push({ ...enriched, lane: 'favourite_carry', rankScore: score });
+    } else if (
+      bidDepth >= SECONDARY_MIN_TOP2_DEPTH_USD &&
+      askDepth >= SECONDARY_MIN_TOP2_DEPTH_USD &&
+      spread <= SECONDARY_MAX_SPREAD + 1e-9 &&
+      mid >= SECONDARY_MIN_MID &&
+      mid <= SECONDARY_MAX_MID &&
+      // Guard against holding near-term 50/50 coin-flips into binary settlement inside the race window.
+      (!Number.isFinite(c.endsAt) || c.endsAt >= raceCutoffMs || mid >= 0.72)
+    ) {
+      // Deepest book, tightest spread, highest 24h volume
+      const score = minDepth * Math.log10(Math.max(10, (c.volume || 0) + 10)) / (1 + 200 * spread);
+      secondaries.push({ ...enriched, lane: 'deep_book_hold', rankScore: score });
     }
-  };
+  }
+
+  primaries.sort((a, b) => b.rankScore - a.rankScore);
+  secondaries.sort((a, b) => b.rankScore - a.rankScore);
 
   const out = [];
   const usedClusters = new Set();
   const usedSymbols = new Set();
-  pickWithMaxSpread(eligible, PICK_MAX_SPREAD, out, usedClusters, usedSymbols);
-  if (out.length < 6) {
-    pickWithMaxSpread(eligible, PICK_FALLBACK_MAX_SPREAD, out, usedClusters, usedSymbols);
-  }
-  // Only relax cluster deduplication in an extraordinarily thin market (< 3 distinct events).
-  if (out.length < Math.min(3, maxPicks)) {
-    for (const c of eligible) {
-      if (out.length >= Math.min(3, maxPicks)) break;
-      if (c.spread <= PICK_FALLBACK_MAX_SPREAD && !usedSymbols.has(c.symbol)) {
-        usedSymbols.add(c.symbol);
-        out.push(c);
-      }
-    }
+  const usedSlugs = new Set();
+
+  const tryAdd = (c) => {
+    if (out.length >= maxPicks) return;
+    if (usedSymbols.has(c.symbol)) return;
+    if (c.slug && usedSlugs.has(c.slug)) return;
+    const clusters = eventClusterKeys(c.symbol, c.eventKey);
+    if (clusters.some((k) => usedClusters.has(k))) return;
+    for (const k of clusters) usedClusters.add(k);
+    usedSymbols.add(c.symbol);
+    if (c.slug) usedSlugs.add(c.slug);
+    out.push(c);
+  };
+
+  for (const c of primaries) tryAdd(c);
+  if (out.length < NEAR_TERM_FAV_TARGET) {
+    for (const c of secondaries) tryAdd(c);
   }
   return out;
+}
+
+/** Builds a 100% passive GTC limit order payload (zero market orders). */
+export function buildLimitOrder({ clientOrderId, symbol, side, qty, limitPrice }) {
+  return {
+    client_order_id: clientOrderId,
+    symbol,
+    asset_class: ASSET_CLASS,
+    side,
+    type: ORDER_TYPE,
+    qty: String(qty),
+    limit_price: String(limitPrice),
+    time_in_force: TIME_IN_FORCE,
+  };
 }
 
 /** Persistent state loader (outside repo). */
@@ -418,10 +651,13 @@ export function loadStateFile(statePath, commit8) {
     peakEquity: null,
     circuitBreakerHaltedDay: null,
     windowFillsApprox: 0,
-    starterCount: 0,
     entryInfo: {},
+    lastOrderAt: {},
+    orderFirstSeen: {},
+    pendingOrders: {},
     history: {},
     picks: [],
+    pickLanes: {},
     nextPick: 0,
     tokens: {},
     meta: {},
@@ -434,6 +670,10 @@ export function loadStateFile(statePath, commit8) {
       ...parsed,
       seq: Math.max(minSeq, Number(parsed.seq) || 0),
       entryInfo: parsed.entryInfo && typeof parsed.entryInfo === 'object' ? parsed.entryInfo : {},
+      lastOrderAt: parsed.lastOrderAt && typeof parsed.lastOrderAt === 'object' ? parsed.lastOrderAt : {},
+      orderFirstSeen: parsed.orderFirstSeen && typeof parsed.orderFirstSeen === 'object' ? parsed.orderFirstSeen : {},
+      pendingOrders: parsed.pendingOrders && typeof parsed.pendingOrders === 'object' ? parsed.pendingOrders : {},
+      pickLanes: parsed.pickLanes && typeof parsed.pickLanes === 'object' ? parsed.pickLanes : {},
       history: parsed.history && typeof parsed.history === 'object' ? parsed.history : {},
       tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
       meta: parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : {},
@@ -512,7 +752,7 @@ function parseReferencePrices() {
   return out;
 }
 
-/** Fetches active Polymarket contracts, most-traded in 24h first. */
+/** Fetches active Polymarket contracts (YES & NO), most-traded in 24h first, capturing resolution status. */
 export async function fetchPolymarketMarkets(maxMarkets = MARKETS_READ) {
   const list = (v) => (Array.isArray(v) ? v : JSON.parse(v || '[]'));
   const contracts = [];
@@ -521,15 +761,29 @@ export async function fetchPolymarketMarkets(maxMarkets = MARKETS_READ) {
     const markets = await fetchJson(url);
     for (const m of markets) {
       if (m.enableOrderBook === false || m.acceptingOrders === false) continue;
+      if (m.resolved === true) continue;
+      const resolutionStatus = m.umaResolutionStatus ?? null;
+      if (isDisputedMarket(resolutionStatus)) continue;
       const tokens = list(m.version === 'v2' ? m.positionIds : m.clobTokenIds);
       if (!m.slug || tokens.length !== 2) continue;
       const endsAt = Date.parse(m.endDate);
       const volume = Number(m.volume24hr) || 0;
       const ev = Array.isArray(m.events) && m.events.length > 0 ? m.events[0] : null;
       const eventKey = ev?.slug ?? (ev?.id != null ? String(ev.id) : null);
+      const tickHint = Number(m.orderPriceMinTickSize);
       for (const [i, side] of ['YES', 'NO'].entries()) {
         const symbol = contractSymbol(m.slug, side, tokens[i]);
-        contracts.push({ symbol, token: tokens[i], volume, endsAt, side, slug: m.slug, eventKey });
+        contracts.push({
+          symbol,
+          token: tokens[i],
+          volume,
+          endsAt,
+          side,
+          slug: m.slug,
+          eventKey,
+          resolutionStatus,
+          priceIncrement: Number.isFinite(tickHint) && tickHint > 0 ? tickHint : DEFAULT_PRICE_INCREMENT,
+        });
       }
     }
     if (markets.length < 100) break;
@@ -551,7 +805,7 @@ export async function findContracts(symbols) {
   return found;
 }
 
-/** Safe best-bid / best-ask extraction avoiding Math.max(...empty) stack limits. */
+/** Fetches Polymarket CLOB order books with top-2 bid/ask depth in USD. */
 export async function fetchBooks(tokens) {
   const books = new Map();
   const unique = [...new Set(tokens.filter(Boolean))];
@@ -563,18 +817,9 @@ export async function fetchBooks(tokens) {
       body: JSON.stringify(chunk.map((t) => ({ token_id: t }))),
     });
     for (const doc of docs) {
-      let bid = -Infinity;
-      for (const l of doc.bids ?? []) {
-        const p = Number(l.price);
-        if (Number.isFinite(p) && p > bid) bid = p;
-      }
-      let ask = Infinity;
-      for (const l of doc.asks ?? []) {
-        const p = Number(l.price);
-        if (Number.isFinite(p) && p < ask) ask = p;
-      }
-      if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0 && ask >= bid) {
-        books.set(doc.asset_id, { bid, ask, mid: (bid + ask) / 2, spread: ask - bid });
+      const depth = computeBookDepth(doc, 2);
+      if (depth) {
+        books.set(doc.asset_id, depth);
       }
     }
   }
@@ -587,7 +832,14 @@ async function fetchPublicQuotes(runtime, symbols) {
     const found = await findContracts(unknown);
     for (const [symbol, c] of found) {
       runtime.state.tokens[symbol] = c.token;
-      runtime.state.meta[symbol] = { endsAt: c.endsAt, volume: c.volume };
+      const existing = runtime.state.meta[symbol] ?? {};
+      runtime.state.meta[symbol] = {
+        ...existing,
+        endsAt: c.endsAt,
+        volume: c.volume,
+        resolutionStatus: c.resolutionStatus ?? null,
+        priceIncrement: existing.priceIncrement ?? c.priceIncrement ?? DEFAULT_PRICE_INCREMENT,
+      };
     }
     runtime.nextLookup = Date.now() + LOOKUP_MS;
   }
@@ -612,6 +864,7 @@ async function ownPrice(runtime, symbol) {
 
 async function pickContracts(runtime) {
   let listed = null;
+  const increments = new Map();
   if (runtime.apiKey) {
     listed = new Set();
     let cursor = '';
@@ -619,33 +872,124 @@ async function pickContracts(runtime) {
       const qs = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
       const page = await apiJson(runtime.baseUrl, runtime.apiKey, `/v1/instruments?asset_class=prediction&resolution_status=open&limit=500${qs}`);
       for (const i of page.items ?? []) {
-        if (i.tradable && !i.close_only && i.symbol.endsWith(TRADED_SUFFIX)) listed.add(i.symbol);
+        if (i.tradable && !i.close_only && !isDisputedMarket(i.resolution_status) && PREDICTION_SYMBOL_RE.test(String(i.symbol))) {
+          listed.add(i.symbol);
+          const inc = Number(i.price_increment);
+          if (Number.isFinite(inc) && inc > 0) increments.set(i.symbol, inc);
+        }
       }
       cursor = page.has_more ? page.next_cursor : '';
     } while (cursor);
     if (listed.size === 0) return [];
   }
 
+  const now = Date.now();
   const allMarkets = await fetchPolymarketMarkets(MARKETS_READ);
-  const candidates = allMarkets.filter((c) => {
-    if (!c.symbol.endsWith(TRADED_SUFFIX)) return false;
+  const eligible = allMarkets.filter((c) => {
     if (listed && !listed.has(c.symbol)) return false;
-    return Number.isFinite(c.endsAt) && c.endsAt > Date.now() + runtime.minDaysToEnd * DAY_MS;
+    if (isDisputedMarket(c.resolutionStatus)) return false;
+    return true;
   });
-  candidates.sort((a, b) => b.volume - a.volume);
-  const topCandidates = candidates.slice(0, 120);
-  const books = await fetchBooks(topCandidates.map((c) => c.token));
-  const picks = selectDiversifiedPicks(topCandidates, books, {
-    now: Date.now(),
-    minDaysToEnd: runtime.minDaysToEnd,
+
+  // Prioritize near-term contracts inside race window first, then highest 24h volume.
+  const nearTerm = eligible
+    .filter((c) => Number.isFinite(c.endsAt) && c.endsAt >= now + NEAR_TERM_MIN_HOURS_LEFT * HOUR_MS && c.endsAt < runtime.raceCutoffMs)
+    .sort((a, b) => b.volume - a.volume)
+    .slice(0, 350);
+  const nearSet = new Set(nearTerm.map((c) => c.token));
+  const deepRest = eligible
+    .filter((c) => !nearSet.has(c.token))
+    .sort((a, b) => b.volume - a.volume)
+    .slice(0, 350);
+
+  const scanSet = [...nearTerm, ...deepRest];
+  const books = await fetchBooks(scanSet.map((c) => c.token));
+  const picks = selectDiversifiedPicks(scanSet, books, {
+    now,
+    raceCutoffMs: runtime.raceCutoffMs,
     maxPicks: DEFAULT_PICKS,
   });
 
   for (const c of picks) {
     runtime.state.tokens[c.symbol] = c.token;
-    runtime.state.meta[c.symbol] = { endsAt: c.endsAt, volume: c.volume };
+    runtime.state.pickLanes[c.symbol] = c.lane;
+    const priceIncrement = increments.get(c.symbol) ?? Math.max(DEFAULT_PRICE_INCREMENT, c.tickSize || DEFAULT_PRICE_INCREMENT);
+    runtime.state.meta[c.symbol] = {
+      endsAt: c.endsAt,
+      volume: c.volume,
+      resolutionStatus: c.resolutionStatus ?? null,
+      priceIncrement,
+      lane: c.lane,
+    };
   }
   return picks;
+}
+
+/**
+ * Fetches open prediction orders via GET /v1/orders?status=open, skips bind/non-prediction orders,
+ * cancels stale unfilled resting orders older than STALE_ORDER_MS (15m) via DELETE /v1/orders/<id>,
+ * and returns the set of symbols that currently have an active resting prediction order.
+ */
+export async function manageOpenOrders(runtime, now = Date.now()) {
+  const openSymbols = new Set();
+  const activeIds = new Set();
+  if (!runtime.apiKey) {
+    return { openSymbols, cancelled: [] };
+  }
+  const page = await apiJson(runtime.baseUrl, runtime.apiKey, '/v1/orders?status=open');
+  const items = Array.isArray(page) ? page : (page?.items ?? page?.orders ?? []);
+  const cancelled = [];
+
+  for (const o of items) {
+    const symbol = String(o?.symbol ?? '');
+    const clientOrderId = String(o?.client_order_id ?? '');
+    // NEVER touch BTC-USD or mf1: bind orders!
+    if (clientOrderId.startsWith('mf1:')) continue;
+    if (o?.asset_class && o.asset_class !== ASSET_CLASS) continue;
+    if (!PREDICTION_SYMBOL_RE.test(symbol)) continue;
+
+    const orderId = String(o?.id ?? o?.order_id ?? '');
+    if (orderId) activeIds.add(orderId);
+    const createdRaw = o?.created_at ?? o?.submitted_at ?? o?.timestamp ?? null;
+    let createdMs = createdRaw != null ? Date.parse(String(createdRaw)) : NaN;
+    if (!Number.isFinite(createdMs) && createdRaw != null && Number.isFinite(Number(createdRaw))) {
+      const n = Number(createdRaw);
+      createdMs = n < 1e12 ? n * 1000 : n;
+    }
+    if (!Number.isFinite(createdMs)) {
+      if (orderId) {
+        if (!Number.isFinite(runtime.state.orderFirstSeen[orderId])) {
+          runtime.state.orderFirstSeen[orderId] = now;
+        }
+        createdMs = runtime.state.orderFirstSeen[orderId];
+      } else {
+        createdMs = now;
+      }
+    }
+
+    const ageMs = now - createdMs;
+    if (orderId && ageMs >= STALE_ORDER_MS) {
+      try {
+        await apiJson(runtime.baseUrl, runtime.apiKey, `/v1/orders/${encodeURIComponent(orderId)}`, {
+          method: 'DELETE',
+        });
+        cancelled.push({ orderId, symbol, ageMs });
+        delete runtime.state.orderFirstSeen[orderId];
+        delete runtime.state.pendingOrders[orderId];
+        console.log(`[${new Date(now).toISOString()}] CANCELLED stale resting order=${orderId} symbol=${symbol} age=${Math.round(ageMs / 1000)}s`);
+      } catch (err) {
+        openSymbols.add(symbol);
+        console.warn(`[${new Date(now).toISOString()}] failed to cancel stale order=${orderId} symbol=${symbol}: ${err.message}`);
+      }
+    } else {
+      openSymbols.add(symbol);
+    }
+  }
+
+  for (const trackedId of Object.keys(runtime.state.orderFirstSeen)) {
+    if (!activeIds.has(trackedId)) delete runtime.state.orderFirstSeen[trackedId];
+  }
+  return { openSymbols, cancelled };
 }
 
 async function currentSymbols(runtime, positions) {
@@ -655,8 +999,10 @@ async function currentSymbols(runtime, positions) {
       const picks = await pickContracts(runtime);
       if (picks.length > 0) {
         runtime.state.picks = picks.map((p) => p.symbol);
-        runtime.state.nextPick = Date.now() + DAY_MS;
-        console.log(`[${new Date().toISOString()}] picked ${picks.length} contracts (minDays=${runtime.minDaysToEnd}): ${runtime.state.picks.join(', ')}`);
+        runtime.state.nextPick = Date.now() + 6 * HOUR_MS;
+        const favCount = picks.filter((p) => p.lane === 'favourite_carry').length;
+        const deepCount = picks.length - favCount;
+        console.log(`[${new Date().toISOString()}] picked ${picks.length} contracts (favCarry=${favCount}, deepBook=${deepCount}): ${runtime.state.picks.join(', ')}`);
       } else {
         console.warn(`[${new Date().toISOString()}] no qualifying contracts found; retrying next cycle`);
       }
@@ -670,20 +1016,24 @@ async function currentSymbols(runtime, positions) {
   return [...new Set([...held, ...runtime.state.picks])];
 }
 
-export async function step(runtime) {
+export async function step(runtime, now = Date.now()) {
   let equity = 100_000;
   let positions = new Map();
+  let openSymbols = new Set();
+
   if (runtime.dryRun && !runtime.apiKey) {
-    console.log(`[${new Date().toISOString()}] [DRY-RUN] using synthetic equity=$${equity.toFixed(2)}`);
+    console.log(`[${new Date(now).toISOString()}] [DRY-RUN] using synthetic equity=$${equity.toFixed(2)}`);
   } else {
-    const [account, posList] = await Promise.all([
+    const [account, posList, openInfo] = await Promise.all([
       apiJson(runtime.baseUrl, runtime.apiKey, '/v1/account'),
       apiJson(runtime.baseUrl, runtime.apiKey, '/v1/positions'),
+      manageOpenOrders(runtime, now),
     ]);
     equity = Number(account.equity ?? 0);
     if (!Number.isFinite(equity) || equity <= 0) {
       throw new Error('Account equity unavailable or non-positive');
     }
+    openSymbols = openInfo.openSymbols;
     positions = new Map(
       (posList.items ?? []).map((p) => [
         String(p.symbol),
@@ -696,9 +1046,9 @@ export async function step(runtime) {
     );
   }
 
-  const cb = checkCircuitBreaker(runtime.state, equity);
+  const cb = checkCircuitBreaker(runtime.state, equity, now);
   if (cb.halted) {
-    console.warn(`[${new Date().toISOString()}] CIRCUIT BREAKER ACTIVE (day=${cb.today}, daily=${(cb.dailyRet * 100).toFixed(2)}%, peak=${(cb.peakRet * 100).toFixed(2)}%)`);
+    console.warn(`[${new Date(now).toISOString()}] CIRCUIT BREAKER ACTIVE (day=${cb.today}, daily=${(cb.dailyRet * 100).toFixed(2)}%, peak=${(cb.peakRet * 100).toFixed(2)}%) — blocking new entries (no market dumps)`);
   }
 
   const symbols = await currentSymbols(runtime, positions);
@@ -707,7 +1057,7 @@ export async function step(runtime) {
     try {
       publicQuotes = await fetchPublicQuotes(runtime, symbols);
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] Polymarket quote fetch failed, cycle skipped: ${err.message}`);
+      console.error(`[${new Date(now).toISOString()}] Polymarket quote fetch failed, cycle skipped: ${err.message}`);
       return;
     }
   }
@@ -725,12 +1075,19 @@ export async function step(runtime) {
     const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0', avgPrice: null };
     const quote = publicQuotes ? publicQuotes.get(symbol) : null;
     let price = quote?.mid ?? null;
+    let bid = quote?.bid ?? null;
+    let ask = quote?.ask ?? null;
     let spread = quote?.spread ?? null;
+    let top2BidDepthUsd = quote?.top2BidDepthUsd ?? 0;
+    let top2AskDepthUsd = quote?.top2AskDepthUsd ?? 0;
     if (price == null) {
       try {
         price = await ownPrice(runtime, symbol);
+        bid = price;
+        ask = price;
+        spread = 0;
       } catch (err) {
-        console.warn(`[${new Date().toISOString()}] ${symbol} skipped: ${err.message}`);
+        console.warn(`[${new Date(now).toISOString()}] ${symbol} skipped: ${err.message}`);
         continue;
       }
     }
@@ -738,41 +1095,55 @@ export async function step(runtime) {
 
     // Reset stale rolling history after 4 missed poll intervals.
     const prev = runtime.state.history[symbol];
-    const stale = !prev || Date.now() - prev.at > 4 * runtime.pollSec * 1000;
+    const stale = !prev || now - prev.at > 4 * runtime.pollSec * 1000;
     const prices = stale ? [] : [...(prev.prices ?? [])];
     prices.push(price);
     if (prices.length > 32) prices.shift();
-    runtime.state.history[symbol] = { at: Date.now(), prices };
+    runtime.state.history[symbol] = { at: now, prices };
 
-    const info = runtime.state.entryInfo[symbol] ?? { avgPrice: pos.avgPrice ?? price, highWater: price };
+    const meta = runtime.state.meta[symbol] ?? {};
+    const lane = runtime.state.pickLanes[symbol] ?? meta.lane ?? 'deep_book_hold';
+    const priceIncrement = Number(meta.priceIncrement) || Math.max(DEFAULT_PRICE_INCREMENT, quote?.tickSize || DEFAULT_PRICE_INCREMENT);
+    const endsAt = meta.endsAt ?? NaN;
+    const resolutionStatus = meta.resolutionStatus ?? null;
+
+    const info = runtime.state.entryInfo[symbol] ?? { avgPrice: pos.avgPrice ?? price, highWater: price, lane };
     if (pos.qty > 0) {
       if (pos.avgPrice && pos.avgPrice > 0) info.avgPrice = pos.avgPrice;
       info.highWater = Math.max(info.highWater ?? price, price);
       info.lastPrice = price;
+      if (!info.lane) info.lane = lane;
       runtime.state.entryInfo[symbol] = info;
     } else if (runtime.state.entryInfo[symbol]) {
       delete runtime.state.entryInfo[symbol];
     }
 
-    const stats = computeEwmaVol(prices);
-    const endsAt = runtime.state.meta[symbol]?.endsAt ?? NaN;
     const decision = evaluateSignal({
       symbol,
+      lane,
       price,
+      bid,
+      ask,
       spread,
+      top2BidDepthUsd,
+      top2AskDepthUsd,
       endsAt,
+      resolutionStatus,
+      priceIncrement,
       posQty: pos.qty,
       entryInfo: info,
-      stats,
+      hasOpenOrder: openSymbols.has(symbol),
+      lastOrderAt: Number(runtime.state.lastOrderAt[symbol] ?? 0),
       equity,
       totalInvested,
       maxPosFrac: runtime.maxPosFrac,
       maxTotalExposureFrac: runtime.maxTotalExposureFrac,
       windowFills: runtime.state.windowFillsApprox,
-      starterCount: runtime.state.starterCount,
       circuitBreakerHalted: cb.halted,
+      raceCutoffMs: runtime.raceCutoffMs,
+      now,
     });
-    decisions.push({ symbol, price, spread, endsAt, decision });
+    decisions.push({ symbol, lane, bid, ask, price, spread, top2BidDepthUsd, top2AskDepthUsd, endsAt, decision });
 
     if (decision.action === 'hold') continue;
 
@@ -780,37 +1151,37 @@ export async function step(runtime) {
     const clientOrderId = `mf1.${runtime.commit8}.${nextSeq}`;
     let orderRequest;
     if (decision.action === 'buy') {
-      orderRequest = {
-        client_order_id: clientOrderId,
+      orderRequest = buildLimitOrder({
+        clientOrderId,
         symbol,
-        asset_class: ASSET_CLASS,
         side: 'buy',
-        type: 'market',
-        notional: decision.notional.toFixed(2),
-        time_in_force: TIME_IN_FORCE,
-      };
+        qty: decision.qty,
+        limitPrice: decision.limitPrice,
+      });
     } else {
-      const sellQty =
-        decision.action === 'close'
-          ? pos.qtyText
-          : floorQty(Math.min(pos.qty, pos.qty * (decision.trimFrac ?? 0.5)));
+      const sellQty = pos.qtyText && Number(pos.qtyText) > 0 ? pos.qtyText : floorQty(pos.qty);
       if (!(Number(sellQty) > 0)) continue;
-      orderRequest = {
-        client_order_id: clientOrderId,
+      orderRequest = buildLimitOrder({
+        clientOrderId,
         symbol,
-        asset_class: ASSET_CLASS,
         side: 'sell',
-        type: 'market',
         qty: sellQty,
-        time_in_force: TIME_IN_FORCE,
-      };
+        limitPrice: decision.limitPrice,
+      });
     }
 
-    assertPredictionOrder(orderRequest, { equity, commit8: runtime.commit8 });
+    assertPredictionOrder(orderRequest, {
+      equity,
+      commit8: runtime.commit8,
+      resolutionStatus,
+      bestBid: bid,
+      bestAsk: ask,
+    });
     runtime.state.seq = nextSeq;
 
     if (runtime.dryRun) {
-      console.log(`[${new Date().toISOString()}] [DRY-RUN] ${orderRequest.side} ${orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty} ${symbol} reason=${decision.reason} id=${clientOrderId}`);
+      const estUsd = (Number(orderRequest.qty) * Number(orderRequest.limit_price)).toFixed(2);
+      console.log(`[${new Date(now).toISOString()}] [DRY-RUN] LIMIT ${orderRequest.side} qty=${orderRequest.qty} @ ${orderRequest.limit_price} (~$${estUsd}) ${symbol} lane=${decision.lane ?? lane} reason=${decision.reason} id=${clientOrderId}`);
       continue;
     }
 
@@ -819,42 +1190,41 @@ export async function step(runtime) {
         method: 'POST',
         body: JSON.stringify(orderRequest),
       });
-      runtime.state.windowFillsApprox += 1;
-      if (decision.action === 'buy') {
-        const addedNotional = Number(orderRequest.notional);
-        const addedQty = addedNotional / price;
-        totalInvested += addedNotional;
-        if (decision.isStarter) runtime.state.starterCount += 1;
-        if (pos.qty === 0) {
+      const orderStatus = String(accepted.order?.status ?? 'accepted').toLowerCase();
+      const orderId = String(accepted.receipt?.order_id ?? accepted.order?.id ?? '');
+      runtime.state.lastOrderAt[symbol] = now;
+      openSymbols.add(symbol);
+
+      if (orderStatus === 'filled') {
+        runtime.state.windowFillsApprox += 1;
+        if (decision.action === 'buy') {
+          const fillPx = Number(accepted.order?.avg_fill_price ?? orderRequest.limit_price);
+          const addedNotional = Number(orderRequest.qty) * fillPx;
+          totalInvested += addedNotional;
           runtime.state.entryInfo[symbol] = {
-            avgPrice: price,
-            highWater: price,
-            lastPrice: price,
-            partialTrimDone: false,
-            microTrimDone: false,
+            avgPrice: fillPx,
+            highWater: fillPx,
+            lastPrice: fillPx,
+            lane: decision.lane ?? lane,
           };
-        } else {
-          const oldAvg = info.avgPrice > 0 ? info.avgPrice : price;
-          const blended = (pos.qty * oldAvg + addedQty * price) / (pos.qty + addedQty);
-          runtime.state.entryInfo[symbol] = {
-            ...info,
-            avgPrice: blended,
-            highWater: Math.max(info.highWater ?? price, price),
-            lastPrice: price,
-          };
+        } else if (decision.action === 'close') {
+          delete runtime.state.entryInfo[symbol];
         }
-      } else if (decision.reason === 'take_profit_partial') {
-        runtime.state.entryInfo[symbol] = { ...info, partialTrimDone: true };
-      } else if (decision.reason === 'min_fills_micro_trim') {
-        runtime.state.entryInfo[symbol] = { ...info, microTrimDone: true };
-      } else if (decision.action === 'close') {
-        delete runtime.state.entryInfo[symbol];
+      } else if (orderId) {
+        runtime.state.orderFirstSeen[orderId] = now;
+        runtime.state.pendingOrders[orderId] = {
+          symbol,
+          side: orderRequest.side,
+          lane: decision.lane ?? lane,
+          limitPrice: Number(orderRequest.limit_price),
+          qty: Number(orderRequest.qty),
+          at: now,
+        };
       }
-      const orderStatus = accepted.order?.status ?? 'accepted';
-      const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
-      console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty} ${symbol} reason=${decision.reason} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
+      const estUsd = (Number(orderRequest.qty) * Number(orderRequest.limit_price)).toFixed(2);
+      console.log(`[${new Date(now).toISOString()}] LIMIT ${orderRequest.side} qty=${orderRequest.qty} @ ${orderRequest.limit_price} (~$${estUsd}) ${symbol} lane=${decision.lane ?? lane} reason=${decision.reason} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
+      console.error(`[${new Date(now).toISOString()}] ${symbol} order refused: ${err.message}`);
     }
   }
 
@@ -862,11 +1232,12 @@ export async function step(runtime) {
     saveStateFile(runtime.statePath, runtime.state);
   }
   if (runtime.dryRun) {
-    console.log(`[${new Date().toISOString()}] [DRY-RUN] evaluated ${decisions.length} contracts; state=${runtime.statePath}`);
+    console.log(`[${new Date(now).toISOString()}] [DRY-RUN] evaluated ${decisions.length} contracts; state=${runtime.statePath}`);
     for (const d of decisions) {
-      const daysLeft = Number.isFinite(d.endsAt) ? ((d.endsAt - Date.now()) / DAY_MS).toFixed(1) : '?';
+      const daysLeft = Number.isFinite(d.endsAt) ? ((d.endsAt - now) / DAY_MS).toFixed(1) : '?';
       const sp = d.spread != null ? d.spread.toFixed(4) : 'n/a';
-      console.log(`  - ${d.symbol} mid=${d.price.toFixed(4)} spread=${sp} daysLeft=${daysLeft} action=${d.decision.action} (${d.decision.reason})`);
+      const px = d.decision.limitPrice ? ` lim=${d.decision.limitPrice} qty=${d.decision.qty}` : '';
+      console.log(`  - [${d.lane}] ${d.symbol} bid=${d.bid.toFixed(3)} ask=${d.ask.toFixed(3)} sp=${sp} d2b=$${Math.round(d.top2BidDepthUsd)} d2a=$${Math.round(d.top2AskDepthUsd)} days=${daysLeft} action=${d.decision.action}${px} (${d.decision.reason})`);
     }
   }
 }
@@ -888,10 +1259,14 @@ async function main() {
   const pollSec = Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || 60);
   const maxPosFrac = Math.min(MAX_ORDER_EQUITY_FRAC, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? DEFAULT_MAX_POS_FRAC)));
   const maxTotalExposureFrac = Math.min(0.60, Math.max(0.05, Number(process.env.MAX_TOTAL_EXPOSURE_FRAC ?? DEFAULT_MAX_TOTAL_EXPOSURE_FRAC)));
-  const minDaysToEnd = Math.max(8, Number(process.env.MIN_DAYS_TO_END ?? DEFAULT_MIN_DAYS_TO_END));
+  const raceCutoffRaw = process.env.RACE_END_CUTOFF_ISO?.trim() || DEFAULT_RACE_CUTOFF_ISO;
+  const raceCutoffMs = Date.parse(raceCutoffRaw);
+  if (!Number.isFinite(raceCutoffMs)) {
+    throw new Error(`Invalid RACE_END_CUTOFF_ISO: ${raceCutoffRaw}`);
+  }
   const defaultStateName = dryRun
-    ? `meridian-odds-desk-dryrun-${commit8}.json`
-    : `meridian-odds-desk-state-${commit8}.json`;
+    ? `meridian-carry-desk-dryrun-${commit8}.json`
+    : `meridian-carry-desk-state-${commit8}.json`;
   const statePath = process.env.STATE_FILE?.trim() || resolve(tmpdir(), defaultStateName);
   const priceFeedUrl = process.env.PRICE_FEED_URL?.trim() || '';
   const referencePrices = parseReferencePrices();
@@ -909,7 +1284,7 @@ async function main() {
     pollSec,
     maxPosFrac,
     maxTotalExposureFrac,
-    minDaysToEnd,
+    raceCutoffMs,
     statePath,
     usePublicPrices,
     priceFeedUrl,
@@ -920,7 +1295,7 @@ async function main() {
   };
 
   console.log(
-    `Starting Meridian Odds Desk (mode=${dryRun ? 'dry-run' : 'live'}, asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPos=${maxPosFrac}, maxTotal=${maxTotalExposureFrac}, minDays=${minDaysToEnd})`,
+    `Starting Meridian Carry Desk v2 (mode=${dryRun ? 'dry-run' : 'live'}, type=${ORDER_TYPE}, asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPos=${maxPosFrac}, maxTotal=${maxTotalExposureFrac}, cutoff=${new Date(raceCutoffMs).toISOString()})`,
   );
 
   while (true) {
