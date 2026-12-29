@@ -1,7 +1,8 @@
-// Meridian Carry Desk v2 — Passive limit prediction market bot for predicted-predictions-week-01 (Node 22+, stdlib only).
-// Optimized for annualized MPPM(gamma = 10) with 100% passive GTC limit orders (zero market orders),
+// Meridian Carry Desk v2.1 — Fill-assured passive limit prediction market bot for predicted-predictions-week-01 (Node 22+, stdlib only).
+// Optimized for annualized MPPM(gamma = 10) with GTC limit orders (zero market orders),
 // strict top-2 CLOB depth & micro-impact sizing, diversified near-term favourite carry held to $1.00 settlement,
-// and deep-book tight-spread secondary lane with 6-hour per-symbol cooldown and zero hair-trigger stop-losses.
+// deep-book tight-spread secondary lane, 3h resting TTL with bid-drift reprice, live /v1/orders fill sync,
+// zero cooldown on unfilled cancels, and bounded $220 micro-carry eligibility assurance while fills < 12.
 //
 // Required env vars for live trading (never commit keys):
 //   CT_API_KEY                       API key for your bound predicted.gg agent
@@ -31,6 +32,7 @@ export const ASSET_CLASS = 'prediction';
 export const TIME_IN_FORCE = 'gtc';
 export const ORDER_TYPE = 'limit';
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
+const RACE_ORDER_ID_RE = /^mf1\.[0-9a-f]{8}\.\d+$/i;
 const PREDICTION_SYMBOL_RE = /_(YES|NO)\.[A-Z0-9]+$/;
 
 const HOUR_MS = 3_600_000;
@@ -48,6 +50,15 @@ export const DEFAULT_MAX_POS_FRAC = 0.03;
 export const DEFAULT_MAX_TOTAL_EXPOSURE_FRAC = 0.35;
 export const MIN_FILLS_TARGET = 12;
 export const MAX_FILLS_TARGET = 16;
+
+// Bounded micro-notional eligibility carry assurance (active ONLY while windowFills < MIN_FILLS_TARGET)
+export const ELIGIBILITY_TRANCHE_USD = 220;
+export const ELIGIBILITY_MAX_NOTIONAL_USD = 300;
+export const ELIGIBILITY_MIN_INTERVAL_MS = 20 * 60_000;
+export const ELIGIBILITY_MIN_TOP2_DEPTH_USD = 12_000;
+export const ELIGIBILITY_MAX_SPREAD = 0.012;
+export const ELIGIBILITY_ASSERT_MAX_SPREAD = 0.015;
+const MAX_FILL_SYNC_PAGES = 5;
 
 // Strict CLOB depth & spread gates
 export const MIN_TOP2_DEPTH_USD = 6_000;
@@ -67,8 +78,8 @@ export const NEAR_TERM_FAV_TARGET = 12;
 const MARKETS_READ = 1200;
 const LOOKUP_MS = 900_000;
 
-// Passive order management & cooldowns
-export const STALE_ORDER_MS = 15 * 60_000;
+// Passive order management & cooldowns (cooldown applies ONLY after actual fills)
+export const STALE_ORDER_MS = 3 * HOUR_MS;
 export const SYMBOL_COOLDOWN_MS = 6 * HOUR_MS;
 
 // Exit discipline (NO hair-trigger -2.5% market stop-loss)
@@ -193,7 +204,15 @@ export function eventClusterKey(symbol, eventKey = null) {
  * Enforces 100% passive GTC limit orders in asset_class="prediction", blocks market orders,
  * untagged orders, out-of-class orders, disputed markets, crossing limits, and oversized orders.
  */
-export function assertPredictionOrder(orderRequest, { equity, commit8, resolutionStatus = null, bestBid = null, bestAsk = null }) {
+export function assertPredictionOrder(orderRequest, {
+  equity,
+  commit8,
+  resolutionStatus = null,
+  bestBid = null,
+  bestAsk = null,
+  allowAtAsk = false,
+  spread = null,
+}) {
   if (!orderRequest || typeof orderRequest !== 'object') {
     throw new Error('Order request must be an object');
   }
@@ -230,12 +249,29 @@ export function assertPredictionOrder(orderRequest, { equity, commit8, resolutio
   if (!Number.isFinite(limitPrice) || limitPrice <= 0 || limitPrice >= 1) {
     throw new Error(`COMPLIANCE_BLOCK: limit_price must be strictly in (0, 1), got "${orderRequest.limit_price}"`);
   }
+  const notional = qty * limitPrice;
   if (orderRequest.side === 'buy') {
-    if (Number.isFinite(bestBid) && limitPrice > bestBid + 1e-9) {
-      throw new Error(`COMPLIANCE_BLOCK: passive buy limit_price ${limitPrice} exceeds bestBid ${bestBid}`);
-    }
-    if (Number.isFinite(bestAsk) && limitPrice >= bestAsk - 1e-9) {
-      throw new Error(`COMPLIANCE_BLOCK: buy limit_price ${limitPrice} crosses bestAsk ${bestAsk}`);
+    if (allowAtAsk === true) {
+      if (Number.isFinite(bestAsk) && limitPrice > bestAsk + 1e-9) {
+        throw new Error(`COMPLIANCE_BLOCK: eligibility buy limit_price ${limitPrice} exceeds bestAsk ${bestAsk}`);
+      }
+      if (notional > ELIGIBILITY_MAX_NOTIONAL_USD + 1e-6) {
+        throw new Error(
+          `COMPLIANCE_BLOCK: eligibility buy notional $${notional.toFixed(2)} exceeds $${ELIGIBILITY_MAX_NOTIONAL_USD} cap`,
+        );
+      }
+      if (Number.isFinite(spread) && spread > ELIGIBILITY_ASSERT_MAX_SPREAD + 1e-9) {
+        throw new Error(
+          `COMPLIANCE_BLOCK: eligibility buy spread ${spread} exceeds ${ELIGIBILITY_ASSERT_MAX_SPREAD} cap`,
+        );
+      }
+    } else {
+      if (Number.isFinite(bestBid) && limitPrice > bestBid + 1e-9) {
+        throw new Error(`COMPLIANCE_BLOCK: passive buy limit_price ${limitPrice} exceeds bestBid ${bestBid}`);
+      }
+      if (Number.isFinite(bestAsk) && limitPrice >= bestAsk - 1e-9) {
+        throw new Error(`COMPLIANCE_BLOCK: buy limit_price ${limitPrice} crosses bestAsk ${bestAsk}`);
+      }
     }
   } else {
     if (Number.isFinite(bestAsk) && limitPrice < bestAsk - 1e-9) {
@@ -245,7 +281,6 @@ export function assertPredictionOrder(orderRequest, { equity, commit8, resolutio
       throw new Error(`COMPLIANCE_BLOCK: sell limit_price ${limitPrice} crosses bestBid ${bestBid}`);
     }
   }
-  const notional = qty * limitPrice;
   if (!Number.isFinite(equity) || equity <= 0) {
     throw new Error('COMPLIANCE_BLOCK: equity must be positive for order sizing check');
   }
@@ -367,11 +402,13 @@ export function checkCircuitBreaker(state, equity, now = Date.now()) {
 }
 
 /**
- * Passive strategy evaluator for Meridian Carry Desk v2.
+ * Strategy evaluator for Meridian Carry Desk v2.1.
  * Lane 1 ("favourite_carry"): Near-term deep favourites (0.78 <= bestBid <= 0.95, spread <= 0.015, depth >= $6k)
  *   -> passive GTC limit buy at bestBid, HOLD TO $1.00 SETTLEMENT (zero exit fee/spread).
  * Lane 2 ("deep_book_hold"): Deepest-book liquid contracts (depth >= $12k, spread <= 0.010, 0.35 <= mid <= 0.88)
- *   -> passive GTC limit buy at bestBid, passive TP at max(entry + 0.015, bestAsk), 6h per-symbol cooldown.
+ *   -> passive GTC limit buy at bestBid, passive TP at max(entry + 0.015, bestAsk), 6h post-fill cooldown.
+ * Fill-Assurance (active ONLY while windowFills < MIN_FILLS_TARGET):
+ *   -> bounded $220 GTC limit buy capped at bestAsk on deep tight-spread carry/hold contracts (max 2 on boot, then 1 / 20m).
  * NO hair-trigger -2.5% market stop-loss; only passive limit exit if mid drops > 8% below entry.
  * Actions: 'hold' | 'buy' | 'close'
  */
@@ -391,6 +428,8 @@ export function evaluateSignal({
   entryInfo = null,
   hasOpenOrder = false,
   lastOrderAt = 0,
+  lastEligibilityFillAt = 0,
+  bootEligibilityPlaced = 0,
   equity = 100_000,
   totalInvested = 0,
   maxPosFrac = DEFAULT_MAX_POS_FRAC,
@@ -500,14 +539,58 @@ export function evaluateSignal({
     return { action: 'hold', reason: 'outside_lane_criteria' };
   }
 
+  const remainingPos = Math.max(0, equity * maxPosFrac - currentValue);
+  const remainingTotal = Math.max(0, equity * maxTotalExposureFrac - totalInvested);
+
+  // Bounded micro-notional marketable-limit carry assurance strictly while windowFills < MIN_FILLS_TARGET (12)
+  const eligPaceAllowed = windowFills < MIN_FILLS_TARGET && (
+    (windowFills === 0 && bootEligibilityPlaced < 2) ||
+    (now - (Number(lastEligibilityFillAt) || 0) >= ELIGIBILITY_MIN_INTERVAL_MS)
+  );
+  const eligContractOk =
+    top2BidDepthUsd >= ELIGIBILITY_MIN_TOP2_DEPTH_USD &&
+    top2AskDepthUsd >= ELIGIBILITY_MIN_TOP2_DEPTH_USD &&
+    effectiveSpread <= ELIGIBILITY_MAX_SPREAD + 1e-9 &&
+    effectiveAsk >= 0.72 - 1e-9 &&
+    effectiveAsk <= 0.96 + 1e-9 &&
+    (
+      (selectedLane === 'favourite_carry' && Number.isFinite(endsAt) && endsAt < raceCutoffMs) ||
+      (selectedLane === 'deep_book_hold' && effectiveMid >= 0.72 - 1e-9 && effectiveMid <= 0.93 + 1e-9)
+    );
+
+  if (eligPaceAllowed && eligContractOk) {
+    let limitPrice = roundPriceUp(effectiveAsk, priceIncrement);
+    if (Number(limitPrice) > effectiveAsk + 1e-9) {
+      limitPrice = roundPriceDown(effectiveAsk, priceIncrement);
+    }
+    const limitNum = Number(limitPrice);
+    if (limitNum > 0 && limitNum < 1 && limitNum <= effectiveAsk + 1e-9) {
+      const cap = Math.min(ELIGIBILITY_TRANCHE_USD, ELIGIBILITY_MAX_NOTIONAL_USD, remainingPos, remainingTotal);
+      if (Number.isFinite(cap) && cap > 0) {
+        const qtyStr = floorQty(cap / limitNum);
+        const qtyNum = Number(qtyStr);
+        const notional = qtyNum * limitNum;
+        if (qtyNum > 0 && notional >= 10 && notional <= ELIGIBILITY_MAX_NOTIONAL_USD + 1e-6) {
+          return {
+            action: 'buy',
+            lane: selectedLane,
+            isEligibilityMicroCarry: true,
+            reason: 'eligibility_micro_carry_limit',
+            limitPrice,
+            qty: qtyStr,
+            notional,
+          };
+        }
+      }
+    }
+  }
+
   const limitPrice = roundPriceDown(effectiveBid, priceIncrement);
   const limitNum = Number(limitPrice);
   if (!(limitNum > 0 && limitNum < 1 && limitNum < effectiveAsk)) {
     return { action: 'hold', reason: 'invalid_passive_limit' };
   }
 
-  const remainingPos = Math.max(0, equity * maxPosFrac - currentValue);
-  const remainingTotal = Math.max(0, equity * maxTotalExposureFrac - totalInvested);
   const sizing = computeOrderSizing({
     equity,
     top2DepthUsd,
@@ -522,6 +605,7 @@ export function evaluateSignal({
   return {
     action: 'buy',
     lane: selectedLane,
+    isEligibilityMicroCarry: false,
     reason: selectedLane === 'favourite_carry' ? 'favourite_carry_passive_bid' : 'deep_book_passive_bid',
     limitPrice,
     qty: sizing.qty,
@@ -651,6 +735,8 @@ export function loadStateFile(statePath, commit8) {
     peakEquity: null,
     circuitBreakerHaltedDay: null,
     windowFillsApprox: 0,
+    lastEligibilityFillAt: 0,
+    bootEligibilityPlaced: 0,
     entryInfo: {},
     lastOrderAt: {},
     orderFirstSeen: {},
@@ -669,6 +755,9 @@ export function loadStateFile(statePath, commit8) {
       ...defaults,
       ...parsed,
       seq: Math.max(minSeq, Number(parsed.seq) || 0),
+      windowFillsApprox: Math.max(0, Number(parsed.windowFillsApprox) || 0),
+      lastEligibilityFillAt: Math.max(0, Number(parsed.lastEligibilityFillAt) || 0),
+      bootEligibilityPlaced: Math.max(0, Number(parsed.bootEligibilityPlaced) || 0),
       entryInfo: parsed.entryInfo && typeof parsed.entryInfo === 'object' ? parsed.entryInfo : {},
       lastOrderAt: parsed.lastOrderAt && typeof parsed.lastOrderAt === 'object' ? parsed.lastOrderAt : {},
       orderFirstSeen: parsed.orderFirstSeen && typeof parsed.orderFirstSeen === 'object' ? parsed.orderFirstSeen : {},
@@ -925,12 +1014,82 @@ async function pickContracts(runtime) {
   return picks;
 }
 
+function parseOrderTimestampMs(raw) {
+  if (raw == null) return NaN;
+  const text = String(raw).trim();
+  if (!text) return NaN;
+  let ts = Date.parse(text);
+  if (!Number.isFinite(ts) && Number.isFinite(Number(text))) {
+    const n = Number(text);
+    ts = n < 1e12 ? n * 1000 : n;
+  }
+  return Number.isFinite(ts) && ts > 0 ? ts : NaN;
+}
+
+/**
+ * Syncs live filled race orders from GET /v1/orders?limit=100 (bounded pagination),
+ * counting unique orders matching /^mf1\.[0-9a-f]{8}\.\d+$/i with filled_qty > 0 or status === 'filled'.
+ * Updates windowFillsApprox (monotonic max), lastEligibilityFillAt, and per-symbol post-fill lastOrderAt.
+ */
+export async function syncWindowFills(runtime, now = Date.now()) {
+  if (!runtime.apiKey) {
+    return { filledCount: 0, windowFills: Number(runtime.state.windowFillsApprox) || 0, latestFillAt: 0 };
+  }
+  const filledIds = new Set();
+  const seenCursors = new Set();
+  let latestFillAt = 0;
+  let cursor = '';
+
+  for (let pageIdx = 0; pageIdx < MAX_FILL_SYNC_PAGES; pageIdx += 1) {
+    const qs = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+    const page = await apiJson(runtime.baseUrl, runtime.apiKey, `/v1/orders?limit=100${qs}`);
+    const items = Array.isArray(page) ? page : (page?.items ?? page?.orders ?? []);
+
+    for (const o of items) {
+      const clientOrderId = String(o?.client_order_id ?? '');
+      if (!RACE_ORDER_ID_RE.test(clientOrderId)) continue;
+      const filledQty = Number(o?.filled_qty ?? o?.filled_quantity ?? 0);
+      const status = String(o?.status ?? '').toLowerCase();
+      if (!(filledQty > 0 || status === 'filled')) continue;
+
+      const orderId = String(o?.id ?? o?.order_id ?? '');
+      filledIds.add(orderId || clientOrderId);
+
+      const ts = parseOrderTimestampMs(
+        o?.filled_at ?? o?.last_fill_at ?? o?.updated_at ?? o?.created_at ?? o?.submitted_at ?? o?.timestamp ?? null,
+      );
+      if (Number.isFinite(ts)) {
+        const safeTs = Math.min(ts, now);
+        if (safeTs > latestFillAt) latestFillAt = safeTs;
+        const symbol = String(o?.symbol ?? '');
+        if (symbol && safeTs > (Number(runtime.state.lastOrderAt[symbol]) || 0)) {
+          runtime.state.lastOrderAt[symbol] = safeTs;
+        }
+      }
+      if (orderId && runtime.state.pendingOrders[orderId]) {
+        delete runtime.state.pendingOrders[orderId];
+      }
+    }
+
+    if (!page?.has_more || !page?.next_cursor || seenCursors.has(page.next_cursor)) break;
+    seenCursors.add(page.next_cursor);
+    cursor = String(page.next_cursor);
+  }
+
+  const prevFills = Number(runtime.state.windowFillsApprox) || 0;
+  runtime.state.windowFillsApprox = Math.max(prevFills, filledIds.size);
+  if (latestFillAt > (Number(runtime.state.lastEligibilityFillAt) || 0)) {
+    runtime.state.lastEligibilityFillAt = latestFillAt;
+  }
+  return { filledCount: filledIds.size, windowFills: runtime.state.windowFillsApprox, latestFillAt };
+}
+
 /**
  * Fetches open prediction orders via GET /v1/orders?status=open, skips bind/non-prediction orders,
- * cancels stale unfilled resting orders older than STALE_ORDER_MS (15m) via DELETE /v1/orders/<id>,
- * and returns the set of symbols that currently have an active resting prediction order.
+ * cancels resting buy orders when live bid drifts up >= 2 * priceIncrement or orders age >= STALE_ORDER_MS (3h),
+ * NEVER sets lastOrderAt cooldown when cancelling unfilled orders, and records lastOrderAt only on actual fills.
  */
-export async function manageOpenOrders(runtime, now = Date.now()) {
+export async function manageOpenOrders(runtime, now = Date.now(), quotes = null) {
   const openSymbols = new Set();
   const activeIds = new Set();
   if (!runtime.apiKey) {
@@ -949,13 +1108,21 @@ export async function manageOpenOrders(runtime, now = Date.now()) {
     if (!PREDICTION_SYMBOL_RE.test(symbol)) continue;
 
     const orderId = String(o?.id ?? o?.order_id ?? '');
-    if (orderId) activeIds.add(orderId);
-    const createdRaw = o?.created_at ?? o?.submitted_at ?? o?.timestamp ?? null;
-    let createdMs = createdRaw != null ? Date.parse(String(createdRaw)) : NaN;
-    if (!Number.isFinite(createdMs) && createdRaw != null && Number.isFinite(Number(createdRaw))) {
-      const n = Number(createdRaw);
-      createdMs = n < 1e12 ? n * 1000 : n;
+    const filledQty = Number(o?.filled_qty ?? o?.filled_quantity ?? 0);
+    const status = String(o?.status ?? '').toLowerCase();
+    if (filledQty > 0 || status === 'filled') {
+      runtime.state.lastOrderAt[symbol] = now;
     }
+    if (status === 'filled') {
+      if (orderId) {
+        delete runtime.state.orderFirstSeen[orderId];
+        delete runtime.state.pendingOrders[orderId];
+      }
+      continue;
+    }
+
+    if (orderId) activeIds.add(orderId);
+    let createdMs = parseOrderTimestampMs(o?.created_at ?? o?.submitted_at ?? o?.timestamp ?? null);
     if (!Number.isFinite(createdMs)) {
       if (orderId) {
         if (!Number.isFinite(runtime.state.orderFirstSeen[orderId])) {
@@ -968,18 +1135,32 @@ export async function manageOpenOrders(runtime, now = Date.now()) {
     }
 
     const ageMs = now - createdMs;
-    if (orderId && ageMs >= STALE_ORDER_MS) {
+    const side = String(o?.side ?? '').toLowerCase();
+    const quote = quotes?.get?.(symbol) ?? null;
+    const limitPrice = Number(o?.limit_price);
+    const liveBid = Number(quote?.bid);
+    const priceIncrement = Number(runtime.state.meta?.[symbol]?.priceIncrement) || Number(quote?.tickSize) || DEFAULT_PRICE_INCREMENT;
+    const bidDrift = (
+      side === 'buy' &&
+      Number.isFinite(liveBid) && liveBid > 0 &&
+      Number.isFinite(limitPrice) && limitPrice > 0
+    ) ? (liveBid - limitPrice) : 0;
+    const bidDriftCancel = bidDrift >= 2 * priceIncrement - 1e-9;
+    const staleCancel = ageMs >= STALE_ORDER_MS;
+
+    if (orderId && (staleCancel || bidDriftCancel)) {
+      const cancelReason = bidDriftCancel ? 'bid_drift' : 'stale';
       try {
         await apiJson(runtime.baseUrl, runtime.apiKey, `/v1/orders/${encodeURIComponent(orderId)}`, {
           method: 'DELETE',
         });
-        cancelled.push({ orderId, symbol, ageMs });
+        cancelled.push({ orderId, symbol, ageMs, reason: cancelReason, bidDrift });
         delete runtime.state.orderFirstSeen[orderId];
         delete runtime.state.pendingOrders[orderId];
-        console.log(`[${new Date(now).toISOString()}] CANCELLED stale resting order=${orderId} symbol=${symbol} age=${Math.round(ageMs / 1000)}s`);
+        console.log(`[${new Date(now).toISOString()}] CANCELLED ${cancelReason} resting order=${orderId} symbol=${symbol} age=${Math.round(ageMs / 1000)}s drift=${bidDrift.toFixed(4)} filled=${filledQty}`);
       } catch (err) {
         openSymbols.add(symbol);
-        console.warn(`[${new Date(now).toISOString()}] failed to cancel stale order=${orderId} symbol=${symbol}: ${err.message}`);
+        console.warn(`[${new Date(now).toISOString()}] failed to cancel ${cancelReason} order=${orderId} symbol=${symbol}: ${err.message}`);
       }
     } else {
       openSymbols.add(symbol);
@@ -1024,16 +1205,14 @@ export async function step(runtime, now = Date.now()) {
   if (runtime.dryRun && !runtime.apiKey) {
     console.log(`[${new Date(now).toISOString()}] [DRY-RUN] using synthetic equity=$${equity.toFixed(2)}`);
   } else {
-    const [account, posList, openInfo] = await Promise.all([
+    const [account, posList] = await Promise.all([
       apiJson(runtime.baseUrl, runtime.apiKey, '/v1/account'),
       apiJson(runtime.baseUrl, runtime.apiKey, '/v1/positions'),
-      manageOpenOrders(runtime, now),
     ]);
     equity = Number(account.equity ?? 0);
     if (!Number.isFinite(equity) || equity <= 0) {
       throw new Error('Account equity unavailable or non-positive');
     }
-    openSymbols = openInfo.openSymbols;
     positions = new Map(
       (posList.items ?? []).map((p) => [
         String(p.symbol),
@@ -1062,6 +1241,16 @@ export async function step(runtime, now = Date.now()) {
     }
   }
 
+  if (!(runtime.dryRun && !runtime.apiKey) && runtime.apiKey) {
+    try {
+      await syncWindowFills(runtime, now);
+    } catch (err) {
+      console.warn(`[${new Date(now).toISOString()}] window fill sync failed: ${err.message}`);
+    }
+    const openInfo = await manageOpenOrders(runtime, now, publicQuotes);
+    openSymbols = openInfo.openSymbols;
+  }
+
   let totalInvested = 0;
   for (const [symbol, pos] of positions) {
     if (pos.qty <= 0 || !PREDICTION_SYMBOL_RE.test(symbol)) continue;
@@ -1070,8 +1259,14 @@ export async function step(runtime, now = Date.now()) {
     totalInvested += pos.qty * p * UNIT_MULTIPLIER;
   }
 
+  // Evaluate favourite_carry candidates before deep_book_hold so initial boot micro-fills grab near-term carry first.
+  const laneRank = (sym) => ((runtime.state.pickLanes[sym] ?? runtime.state.meta[sym]?.lane) === 'favourite_carry' ? 0 : 1);
+  const orderedSymbols = [...symbols].sort((a, b) => laneRank(a) - laneRank(b));
+  let dryBootEligibilityPlaced = Number(runtime.state.bootEligibilityPlaced) || 0;
+  let dryLastEligibilityFillAt = Number(runtime.state.lastEligibilityFillAt) || 0;
+
   const decisions = [];
-  for (const symbol of symbols) {
+  for (const symbol of orderedSymbols) {
     const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0', avgPrice: null };
     const quote = publicQuotes ? publicQuotes.get(symbol) : null;
     let price = quote?.mid ?? null;
@@ -1134,6 +1329,8 @@ export async function step(runtime, now = Date.now()) {
       entryInfo: info,
       hasOpenOrder: openSymbols.has(symbol),
       lastOrderAt: Number(runtime.state.lastOrderAt[symbol] ?? 0),
+      lastEligibilityFillAt: runtime.dryRun ? dryLastEligibilityFillAt : (Number(runtime.state.lastEligibilityFillAt) || 0),
+      bootEligibilityPlaced: runtime.dryRun ? dryBootEligibilityPlaced : (Number(runtime.state.bootEligibilityPlaced) || 0),
       equity,
       totalInvested,
       maxPosFrac: runtime.maxPosFrac,
@@ -1176,12 +1373,18 @@ export async function step(runtime, now = Date.now()) {
       resolutionStatus,
       bestBid: bid,
       bestAsk: ask,
+      allowAtAsk: Boolean(decision.isEligibilityMicroCarry),
+      spread,
     });
     runtime.state.seq = nextSeq;
 
     if (runtime.dryRun) {
+      if (decision.isEligibilityMicroCarry) {
+        dryLastEligibilityFillAt = now;
+        if (runtime.state.windowFillsApprox === 0) dryBootEligibilityPlaced += 1;
+      }
       const estUsd = (Number(orderRequest.qty) * Number(orderRequest.limit_price)).toFixed(2);
-      console.log(`[${new Date(now).toISOString()}] [DRY-RUN] LIMIT ${orderRequest.side} qty=${orderRequest.qty} @ ${orderRequest.limit_price} (~$${estUsd}) ${symbol} lane=${decision.lane ?? lane} reason=${decision.reason} id=${clientOrderId}`);
+      console.log(`[${new Date(now).toISOString()}] [DRY-RUN] LIMIT ${orderRequest.side} qty=${orderRequest.qty} @ ${orderRequest.limit_price} (~$${estUsd}) ${symbol} lane=${decision.lane ?? lane} elig=${decision.isEligibilityMicroCarry ? 1 : 0} reason=${decision.reason} id=${clientOrderId}`);
       continue;
     }
 
@@ -1191,11 +1394,21 @@ export async function step(runtime, now = Date.now()) {
         body: JSON.stringify(orderRequest),
       });
       const orderStatus = String(accepted.order?.status ?? 'accepted').toLowerCase();
+      const filledQty = Number(accepted.order?.filled_qty ?? accepted.order?.filled_quantity ?? 0);
+      const isFilled = orderStatus === 'filled' || filledQty > 0;
       const orderId = String(accepted.receipt?.order_id ?? accepted.order?.id ?? '');
-      runtime.state.lastOrderAt[symbol] = now;
       openSymbols.add(symbol);
 
-      if (orderStatus === 'filled') {
+      if (decision.isEligibilityMicroCarry) {
+        runtime.state.lastEligibilityFillAt = now;
+        if (runtime.state.windowFillsApprox === 0) {
+          runtime.state.bootEligibilityPlaced = (Number(runtime.state.bootEligibilityPlaced) || 0) + 1;
+        }
+      }
+
+      if (isFilled) {
+        // Cooldown applies ONLY when an order actually fills (never on unfilled placement/cancel).
+        runtime.state.lastOrderAt[symbol] = now;
         runtime.state.windowFillsApprox += 1;
         if (decision.action === 'buy') {
           const fillPx = Number(accepted.order?.avg_fill_price ?? orderRequest.limit_price);
@@ -1216,13 +1429,14 @@ export async function step(runtime, now = Date.now()) {
           symbol,
           side: orderRequest.side,
           lane: decision.lane ?? lane,
+          isEligibilityMicroCarry: Boolean(decision.isEligibilityMicroCarry),
           limitPrice: Number(orderRequest.limit_price),
           qty: Number(orderRequest.qty),
           at: now,
         };
       }
       const estUsd = (Number(orderRequest.qty) * Number(orderRequest.limit_price)).toFixed(2);
-      console.log(`[${new Date(now).toISOString()}] LIMIT ${orderRequest.side} qty=${orderRequest.qty} @ ${orderRequest.limit_price} (~$${estUsd}) ${symbol} lane=${decision.lane ?? lane} reason=${decision.reason} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
+      console.log(`[${new Date(now).toISOString()}] LIMIT ${orderRequest.side} qty=${orderRequest.qty} @ ${orderRequest.limit_price} (~$${estUsd}) ${symbol} lane=${decision.lane ?? lane} elig=${decision.isEligibilityMicroCarry ? 1 : 0} reason=${decision.reason} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
     } catch (err) {
       console.error(`[${new Date(now).toISOString()}] ${symbol} order refused: ${err.message}`);
     }
@@ -1232,12 +1446,13 @@ export async function step(runtime, now = Date.now()) {
     saveStateFile(runtime.statePath, runtime.state);
   }
   if (runtime.dryRun) {
-    console.log(`[${new Date(now).toISOString()}] [DRY-RUN] evaluated ${decisions.length} contracts; state=${runtime.statePath}`);
+    console.log(`[${new Date(now).toISOString()}] [DRY-RUN] evaluated ${decisions.length} contracts; fills=${runtime.state.windowFillsApprox}; state=${runtime.statePath}`);
     for (const d of decisions) {
       const daysLeft = Number.isFinite(d.endsAt) ? ((d.endsAt - now) / DAY_MS).toFixed(1) : '?';
       const sp = d.spread != null ? d.spread.toFixed(4) : 'n/a';
       const px = d.decision.limitPrice ? ` lim=${d.decision.limitPrice} qty=${d.decision.qty}` : '';
-      console.log(`  - [${d.lane}] ${d.symbol} bid=${d.bid.toFixed(3)} ask=${d.ask.toFixed(3)} sp=${sp} d2b=$${Math.round(d.top2BidDepthUsd)} d2a=$${Math.round(d.top2AskDepthUsd)} days=${daysLeft} action=${d.decision.action}${px} (${d.decision.reason})`);
+      const elig = d.decision.isEligibilityMicroCarry ? ' elig=1' : '';
+      console.log(`  - [${d.lane}] ${d.symbol} bid=${d.bid.toFixed(3)} ask=${d.ask.toFixed(3)} sp=${sp} d2b=$${Math.round(d.top2BidDepthUsd)} d2a=$${Math.round(d.top2AskDepthUsd)} days=${daysLeft} action=${d.decision.action}${px}${elig} (${d.decision.reason})`);
     }
   }
 }
@@ -1295,7 +1510,7 @@ async function main() {
   };
 
   console.log(
-    `Starting Meridian Carry Desk v2 (mode=${dryRun ? 'dry-run' : 'live'}, type=${ORDER_TYPE}, asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPos=${maxPosFrac}, maxTotal=${maxTotalExposureFrac}, cutoff=${new Date(raceCutoffMs).toISOString()})`,
+    `Starting Meridian Carry Desk v2.1 (mode=${dryRun ? 'dry-run' : 'live'}, type=${ORDER_TYPE}, asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPos=${maxPosFrac}, maxTotal=${maxTotalExposureFrac}, cutoff=${new Date(raceCutoffMs).toISOString()})`,
   );
 
   while (true) {
